@@ -142,11 +142,26 @@ TEST_CASE("Taskbar Transparency - Accent Policy Computation", "[plugin][transpar
         REQUIRE(settings.opacity == Approx(0.65f));
         REQUIRE(settings.color_argb == 0x44000000u);
         REQUIRE(settings.apply_secondary == true);
+        REQUIRE(settings.live_wallpaper_compatibility == false);
 
         const ACCENT_POLICY policy = TE_ComputeAccentPolicy(&settings);
         REQUIRE(policy.AccentState == ACCENT_ENABLE_ACRYLICBLURBEHIND);
         REQUIRE(policy.AccentFlags == 2);
         REQUIRE(policy.GradientColor == 0x2C000000u);
+    }
+
+    SECTION("LiveWallpaper Compatibility Uses a Transparent Tint") {
+        settings.live_wallpaper_compatibility = true;
+        settings.color_argb = 0x80406080u;
+        settings.opacity = 0.5f;
+        const ACCENT_POLICY compatible = TE_ComputeAccentPolicy(&settings);
+        REQUIRE(compatible.AccentState == ACCENT_ENABLE_TRANSPARENTGRADIENT);
+        REQUIRE(compatible.AccentFlags == 2);
+        REQUIRE(compatible.GradientColor == 0x40806040u);
+
+        settings.live_wallpaper_compatibility = false;
+        const ACCENT_POLICY standard = TE_ComputeAccentPolicy(&settings);
+        REQUIRE(standard.AccentState == ACCENT_ENABLE_ACRYLICBLURBEHIND);
     }
 
     SECTION("Tint Mode - Semi-Transparent vs Opaque") {
@@ -268,6 +283,15 @@ TEST_CASE("Taskbar Transparency - JSON Configuration Parsing", "[plugin][transpa
         REQUIRE(settings.color_argb == 0x44000000u);
         REQUIRE(settings.accent_flags == 2);
         REQUIRE(settings.apply_secondary == true);
+        REQUIRE(settings.live_wallpaper_compatibility == false);
+    }
+
+    SECTION("LiveWallpaper Compatibility Config Parses at Root and Plugin Nesting") {
+        REQUIRE(TE_TransparencyConfigParse("{\"live_wallpaper_compatibility\":true}", &settings));
+        REQUIRE(settings.live_wallpaper_compatibility == true);
+        REQUIRE(TE_TransparencyConfigParse(
+            "{\"plugins\":{\"taskbar_transparency\":{\"live_wallpaper_compatibility\":false}}}", &settings));
+        REQUIRE(settings.live_wallpaper_compatibility == false);
     }
 
     SECTION("JSONC Comments Support") {

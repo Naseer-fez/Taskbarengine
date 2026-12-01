@@ -129,6 +129,28 @@ add_executable(te_tests
     ${CMAKE_SOURCE_DIR}/Modules/widget_host/widget_host_model.cpp
 )
 
+# Keep compatibility policy/config coverage independently runnable when an
+# unrelated integration test in the combined suite fails to compile.
+add_executable(te_transparency_tests
+    test_taskbar_compatibility.cpp
+    ${CMAKE_SOURCE_DIR}/Modules/taskbar_transparency/composition_api.c
+    ${CMAKE_SOURCE_DIR}/Modules/taskbar_transparency/transparency_config.c
+    ${CMAKE_SOURCE_DIR}/App/src/config_io.cpp
+)
+target_compile_definitions(te_transparency_tests PRIVATE _CRT_SECURE_NO_WARNINGS)
+target_include_directories(te_transparency_tests PRIVATE
+    ${CMAKE_SOURCE_DIR}/Modules/taskbar_transparency
+    ${CMAKE_SOURCE_DIR}/App/src
+    ${CMAKE_SOURCE_DIR}/SDK/include
+    ${CMAKE_SOURCE_DIR}/ThirdParty/cJSON
+)
+target_link_libraries(te_transparency_tests PRIVATE
+    te_sdk
+    cjson
+    shell32
+    Catch2::Catch2WithMain
+)
+
 target_compile_definitions(te_tests PRIVATE _CRT_SECURE_NO_WARNINGS)
 
 target_link_libraries(te_tests PRIVATE
@@ -182,3 +204,4 @@ include(CTest)
 include(Catch)
 catch_discover_tests(te_tests)
 catch_discover_tests(te_widget_host_tests)
+catch_discover_tests(te_transparency_tests)
