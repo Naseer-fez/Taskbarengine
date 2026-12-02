@@ -77,6 +77,13 @@ ACCENT_POLICY TE_ComputeAccentPolicy(const TE_TransparencySettings* settings) {
         return policy;
     }
 
+    if (settings->live_wallpaper_compatibility && settings->mode != TE_MODE_DISABLED) {
+        policy.AccentState = ACCENT_ENABLE_TRANSPARENTGRADIENT;
+        policy.AccentFlags = (settings->accent_flags != 0) ? settings->accent_flags : 2;
+        policy.GradientColor = TE_ArgbToAbgr(settings->color_argb, settings->opacity);
+        return policy;
+    }
+
     switch (settings->mode) {
         case TE_MODE_CLEAR:
             policy.AccentState = ACCENT_ENABLE_TRANSPARENTGRADIENT;

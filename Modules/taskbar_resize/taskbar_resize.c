@@ -57,10 +57,53 @@ static const PluginMetadata g_metadata = {
 static uint32_t g_current_dpi = 96;
 static RECT g_original_work_area;
 static BOOL g_work_area_saved = FALSE;
+static BOOL g_enabled = FALSE;
 
-static int g_current_child_y_offset = 0;
-static int g_current_child_cy = 0;
-static HWND g_bridge_hwnd = NULL;
+#define TE_MAX_TRACKED_BRIDGES 16
+static HWND g_bridge_hwnds[TE_MAX_TRACKED_BRIDGES];
+static int g_bridge_count = 0;
+
+typedef UINT (WINAPI *GetDpiForWindow_t)(HWND);
+
+static UINT QueryWindowDpi(HWND hwnd, UINT fallback_dpi) {
+    static GetDpiForWindow_t s_pGetDpiForWindow = NULL;
+    static BOOL s_dpi_resolved = FALSE;
+    if (!s_dpi_resolved) {
+        HMODULE user32 = GetModuleHandleW(L"user32.dll");
+        if (user32) {
+            s_pGetDpiForWindow = (GetDpiForWindow_t)(void*)GetProcAddress(user32, "GetDpiForWindow");
+        }
+        s_dpi_resolved = TRUE;
+    }
+    if (s_pGetDpiForWindow && hwnd && IsWindow(hwnd)) {
+        UINT dpi = s_pGetDpiForWindow(hwnd);
+        if (dpi > 0) {
+            return dpi;
+        }
+    }
+    return fallback_dpi ? fallback_dpi : 96;
+}
+
+static void TrackBridgeHwnd(HWND hwnd) {
+    if (!hwnd) return;
+    for (int i = 0; i < g_bridge_count; i++) {
+        if (g_bridge_hwnds[i] == hwnd) return;
+    }
+    if (g_bridge_count < TE_MAX_TRACKED_BRIDGES) {
+        g_bridge_hwnds[g_bridge_count++] = hwnd;
+    }
+}
+
+static void UntrackBridgeHwnd(HWND hwnd) {
+    for (int i = 0; i < g_bridge_count; i++) {
+        if (g_bridge_hwnds[i] == hwnd) {
+            g_bridge_hwnds[i] = g_bridge_hwnds[g_bridge_count - 1];
+            g_bridge_hwnds[g_bridge_count - 1] = NULL;
+            g_bridge_count--;
+            return;
+        }
+    }
+}
 
 int TE_CalculateCenteringOffset(int new_height, int default_height, int padding_top, int padding_bottom, uint32_t dpi) {
     if (dpi == 0) dpi = 96;
@@ -87,7 +130,9 @@ static void ApplyWorkArea(int new_height) {
             g_work_area_saved = TRUE;
         }
 
-        HMONITOR hMon = (g_ctx && g_ctx->monitor) ? g_ctx->monitor : MonitorFromWindow(g_ctx ? g_ctx->taskbar_hwnd : NULL, MONITOR_DEFAULTTOPRIMARY);
+        HWND tb = (g_ctx && g_ctx->taskbar_hwnd) ? g_ctx->taskbar_hwnd : NULL;
+        HMONITOR hMon = tb ? MonitorFromWindow(tb, MONITOR_DEFAULTTOPRIMARY)
+                           : ((g_ctx && g_ctx->monitor) ? g_ctx->monitor : MonitorFromWindow(NULL, MONITOR_DEFAULTTOPRIMARY));
         MONITORINFO mi;
         memset(&mi, 0, sizeof(mi));
         mi.cbSize = sizeof(MONITORINFO);
@@ -103,7 +148,7 @@ static void ApplyWorkArea(int new_height) {
 
             RECT cur_wa;
             if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &cur_wa, 0) || !EqualRect(&cur_wa, &target_wa)) {
-                SystemParametersInfoW(SPI_SETWORKAREA, 0, &target_wa, SPIF_SENDCHANGE | SPIF_UPDATEINIFILE);
+                SystemParametersInfoW(SPI_SETWORKAREA, 0, &target_wa, SPIF_UPDATEINIFILE);
                 ResizeLog(TE_LOG_INFO, "ApplyWorkArea: new work area bottom=%d", target_wa.bottom);
             }
         }
@@ -117,7 +162,9 @@ static void RestoreWorkArea(void) {
         target_wa = g_original_work_area;
         has_target = TRUE;
     } else {
-        HMONITOR hMon = (g_ctx && g_ctx->monitor) ? g_ctx->monitor : MonitorFromWindow(g_ctx ? g_ctx->taskbar_hwnd : NULL, MONITOR_DEFAULTTOPRIMARY);
+        HWND tb = (g_ctx && g_ctx->taskbar_hwnd) ? g_ctx->taskbar_hwnd : NULL;
+        HMONITOR hMon = tb ? MonitorFromWindow(tb, MONITOR_DEFAULTTOPRIMARY)
+                           : ((g_ctx && g_ctx->monitor) ? g_ctx->monitor : MonitorFromWindow(NULL, MONITOR_DEFAULTTOPRIMARY));
         MONITORINFO mi;
         memset(&mi, 0, sizeof(mi));
         mi.cbSize = sizeof(MONITORINFO);
@@ -131,7 +178,7 @@ static void RestoreWorkArea(void) {
     if (has_target) {
         RECT cur_wa;
         if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &cur_wa, 0) || !EqualRect(&cur_wa, &target_wa)) {
-            SystemParametersInfoW(SPI_SETWORKAREA, 0, &target_wa, SPIF_SENDCHANGE | SPIF_UPDATEINIFILE);
+            SystemParametersInfoW(SPI_SETWORKAREA, 0, &target_wa, SPIF_UPDATEINIFILE);
             ResizeLog(TE_LOG_INFO, "RestoreWorkArea: restored work area bottom=%d", target_wa.bottom);
         }
     }
@@ -144,33 +191,60 @@ static LRESULT CALLBACK BridgeSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, L
     switch (msg) {
         case WM_NCDESTROY:
             RemoveWindowSubclass(hwnd, BridgeSubclassProc, uIdSubclass);
+            UntrackBridgeHwnd(hwnd);
             return DefSubclassProc(hwnd, msg, wParam, lParam);
         case WM_WINDOWPOSCHANGING: {
             WINDOWPOS* wp = (WINDOWPOS*)lParam;
-            if (g_current_child_cy > 0 && g_current_child_y_offset != 0) {
-                wp->y = g_current_child_y_offset;
-                wp->cy = g_current_child_cy;
-                wp->flags &= ~(SWP_NOMOVE | SWP_NOSIZE);
+            if (g_enabled && wp && (!(wp->flags & SWP_NOMOVE) || !(wp->flags & SWP_NOSIZE))) {
+                HWND parent = GetParent(hwnd);
+                UINT dpi = QueryWindowDpi(parent ? parent : hwnd, g_current_dpi);
+                int target_cy = TE_ScaleDPI(TE_DEFAULT_TASKBAR_HEIGHT, dpi);
+                int target_y = TE_CalculateCenteringOffset(g_config.height, TE_DEFAULT_TASKBAR_HEIGHT,
+                                                           g_config.padding_top, g_config.padding_bottom,
+                                                           dpi);
+                if (target_cy > 0 && target_y != 0) {
+                    RECT pr;
+                    if (parent && GetClientRect(parent, &pr)) {
+                        int parent_w = pr.right - pr.left;
+                        if (wp->flags & SWP_NOMOVE) {
+                            wp->x = 0;
+                        }
+                        if (wp->flags & SWP_NOSIZE) {
+                            wp->cx = parent_w;
+                        }
+                        wp->y = target_y;
+                        wp->cy = target_cy;
+                        wp->flags &= ~(SWP_NOMOVE | SWP_NOSIZE);
+                    }
+                }
             }
-            break;
+            return DefSubclassProc(hwnd, msg, wParam, lParam);
         }
     }
     return DefSubclassProc(hwnd, msg, wParam, lParam);
 }
 
-static void ResizeChildWindows(HWND parent, int new_height) {
+static void RemoveAllBridgeSubclasses(void) {
+    for (int i = g_bridge_count - 1; i >= 0; i--) {
+        HWND bh = g_bridge_hwnds[i];
+        if (bh && IsWindow(bh)) {
+            RemoveWindowSubclass(bh, BridgeSubclassProc, SUBCLASS_BRIDGE_ID);
+        }
+        g_bridge_hwnds[i] = NULL;
+    }
+    g_bridge_count = 0;
+}
+
+static void ResizeChildWindows(HWND parent, int new_height, uint32_t dpi) {
     (void)new_height;
-    int default_cy = TE_ScaleDPI(TE_DEFAULT_TASKBAR_HEIGHT, g_current_dpi);
+    int default_cy = TE_ScaleDPI(TE_DEFAULT_TASKBAR_HEIGHT, dpi);
     int y_offset = TE_CalculateCenteringOffset(g_config.height, TE_DEFAULT_TASKBAR_HEIGHT,
                                                g_config.padding_top, g_config.padding_bottom,
-                                               g_current_dpi);
+                                               dpi);
     int target_child_cy = default_cy;
 
-    g_current_child_y_offset = y_offset;
-    g_current_child_cy = target_child_cy;
-
     RECT pr;
-    GetClientRect(parent, &pr);
+    if (!GetClientRect(parent, &pr)) return;
     int parent_w = pr.right - pr.left;
 
     HWND child = GetWindow(parent, GW_CHILD);
@@ -178,6 +252,7 @@ static void ResizeChildWindows(HWND parent, int new_height) {
         RECT cr;
         if (GetWindowRect(child, &cr)) {
             int cw = cr.right - cr.left;
+            int ch = cr.bottom - cr.top;
             POINT pt = { cr.left, cr.top };
             ScreenToClient(parent, &pt);
 
@@ -185,36 +260,33 @@ static void ResizeChildWindows(HWND parent, int new_height) {
             GetClassNameW(child, className, ARRAYSIZE(className));
 
             if (wcsstr(className, L"DesktopWindowContentBridge") != NULL) {
-                g_bridge_hwnd = child;
+                TrackBridgeHwnd(child);
                 DWORD_PTR ref_data = 0;
                 if (!GetWindowSubclass(child, BridgeSubclassProc, SUBCLASS_BRIDGE_ID, &ref_data)) {
                     SetWindowSubclass(child, BridgeSubclassProc, SUBCLASS_BRIDGE_ID, 0);
                 }
-                SetWindowPos(child, NULL, 0, y_offset, parent_w, target_child_cy,
-                             SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                if (pt.x != 0 || pt.y != y_offset || cw != parent_w || ch != target_child_cy) {
+                    SetWindowPos(child, NULL, 0, y_offset, parent_w, target_child_cy,
+                                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                }
             } else if (_wcsicmp(className, L"TrayNotifyWnd") == 0 ||
                        _wcsicmp(className, L"ReBarWindow32") == 0 ||
                        _wcsicmp(className, L"Start") == 0) {
-                SetWindowPos(child, NULL, pt.x, y_offset, cw, target_child_cy,
-                             SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                if (pt.y != y_offset || ch != target_child_cy) {
+                    SetWindowPos(child, NULL, pt.x, y_offset, cw, target_child_cy,
+                                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                }
             }
         }
         child = GetWindow(child, GW_HWNDNEXT);
     }
 }
 
-static void RestoreChildWindows(HWND parent) {
-    int default_cy = TE_ScaleDPI(TE_DEFAULT_TASKBAR_HEIGHT, g_current_dpi);
-    g_current_child_y_offset = 0;
-    g_current_child_cy = default_cy;
-
-    if (g_bridge_hwnd && IsWindow(g_bridge_hwnd)) {
-        RemoveWindowSubclass(g_bridge_hwnd, BridgeSubclassProc, SUBCLASS_BRIDGE_ID);
-        g_bridge_hwnd = NULL;
-    }
+static void RestoreChildWindows(HWND parent, uint32_t dpi) {
+    int default_cy = TE_ScaleDPI(TE_DEFAULT_TASKBAR_HEIGHT, dpi);
 
     RECT pr;
-    GetClientRect(parent, &pr);
+    if (!GetClientRect(parent, &pr)) return;
     int parent_w = pr.right - pr.left;
 
     HWND child = GetWindow(parent, GW_CHILD);
@@ -222,6 +294,7 @@ static void RestoreChildWindows(HWND parent) {
         RECT cr;
         if (GetWindowRect(child, &cr)) {
             int cw = cr.right - cr.left;
+            int ch = cr.bottom - cr.top;
             POINT pt = { cr.left, cr.top };
             ScreenToClient(parent, &pt);
 
@@ -230,13 +303,18 @@ static void RestoreChildWindows(HWND parent) {
 
             if (wcsstr(className, L"DesktopWindowContentBridge") != NULL) {
                 RemoveWindowSubclass(child, BridgeSubclassProc, SUBCLASS_BRIDGE_ID);
-                SetWindowPos(child, NULL, 0, 0, parent_w, default_cy,
-                             SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                UntrackBridgeHwnd(child);
+                if (pt.x != 0 || pt.y != 0 || cw != parent_w || ch != default_cy) {
+                    SetWindowPos(child, NULL, 0, 0, parent_w, default_cy,
+                                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                }
             } else if (_wcsicmp(className, L"TrayNotifyWnd") == 0 ||
                        _wcsicmp(className, L"ReBarWindow32") == 0 ||
                        _wcsicmp(className, L"Start") == 0) {
-                SetWindowPos(child, NULL, pt.x, 0, cw, default_cy,
-                             SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                if (pt.y != 0 || ch != default_cy) {
+                    SetWindowPos(child, NULL, pt.x, 0, cw, default_cy,
+                                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                }
             }
         }
         child = GetWindow(child, GW_HWNDNEXT);
@@ -244,30 +322,17 @@ static void RestoreChildWindows(HWND parent) {
 
     /* Notify parent window to re-layout naturally */
     SendMessageW(parent, WM_SIZE, SIZE_RESTORED, MAKELPARAM(parent_w, default_cy));
-    RedrawWindow(parent, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME | RDW_UPDATENOW);
+    RedrawWindow(parent, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
 }
 
-typedef UINT (WINAPI *GetDpiForWindow_t)(HWND);
-
 static void QueryDpi(HWND hwnd) {
-    GetDpiForWindow_t pGetDpiForWindow = (GetDpiForWindow_t)(void*)GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow");
-    if (pGetDpiForWindow && hwnd) {
-        UINT dpi = pGetDpiForWindow(hwnd);
-        if (dpi > 0) {
-            g_current_dpi = dpi;
-        }
-    }
+    g_current_dpi = QueryWindowDpi(hwnd, g_current_dpi);
 }
 
 static void ApplySecondaryTaskbars(int height) {
     HWND sec = NULL;
     while ((sec = FindWindowExW(NULL, sec, L"Shell_SecondaryTrayWnd", NULL)) != NULL) {
-        UINT sec_dpi = g_current_dpi;
-        GetDpiForWindow_t pGetDpiForWindow = (GetDpiForWindow_t)(void*)GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow");
-        if (pGetDpiForWindow) {
-            UINT d = pGetDpiForWindow(sec);
-            if (d > 0) sec_dpi = d;
-        }
+        UINT sec_dpi = QueryWindowDpi(sec, g_current_dpi);
 
         int new_cy = TE_ScaleDPI(height, sec_dpi);
         HMONITOR hMon = MonitorFromWindow(sec, MONITOR_DEFAULTTONEAREST);
@@ -278,8 +343,14 @@ static void ApplySecondaryTaskbars(int height) {
             int x = mi.rcMonitor.left;
             int y = mi.rcMonitor.bottom - new_cy;
             int cx = mi.rcMonitor.right - mi.rcMonitor.left;
-            SetWindowPos(sec, NULL, x, y, cx, new_cy, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-            ResizeChildWindows(sec, new_cy);
+            RECT cur_rect;
+            if (!GetWindowRect(sec, &cur_rect) ||
+                cur_rect.left != x || cur_rect.top != y ||
+                (cur_rect.right - cur_rect.left) != cx ||
+                (cur_rect.bottom - cur_rect.top) != new_cy) {
+                SetWindowPos(sec, NULL, x, y, cx, new_cy, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+            }
+            ResizeChildWindows(sec, new_cy, sec_dpi);
         }
     }
 }
@@ -287,12 +358,7 @@ static void ApplySecondaryTaskbars(int height) {
 static void RestoreSecondaryTaskbars(void) {
     HWND sec = NULL;
     while ((sec = FindWindowExW(NULL, sec, L"Shell_SecondaryTrayWnd", NULL)) != NULL) {
-        UINT sec_dpi = g_current_dpi;
-        GetDpiForWindow_t pGetDpiForWindow = (GetDpiForWindow_t)(void*)GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow");
-        if (pGetDpiForWindow) {
-            UINT d = pGetDpiForWindow(sec);
-            if (d > 0) sec_dpi = d;
-        }
+        UINT sec_dpi = QueryWindowDpi(sec, g_current_dpi);
 
         int default_cy = TE_ScaleDPI(TE_DEFAULT_TASKBAR_HEIGHT, sec_dpi);
         HMONITOR hMon = MonitorFromWindow(sec, MONITOR_DEFAULTTONEAREST);
@@ -303,8 +369,14 @@ static void RestoreSecondaryTaskbars(void) {
             int x = mi.rcMonitor.left;
             int y = mi.rcMonitor.bottom - default_cy;
             int cx = mi.rcMonitor.right - mi.rcMonitor.left;
-            SetWindowPos(sec, NULL, x, y, cx, default_cy, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-            RestoreChildWindows(sec);
+            RECT cur_rect;
+            if (!GetWindowRect(sec, &cur_rect) ||
+                cur_rect.left != x || cur_rect.top != y ||
+                (cur_rect.right - cur_rect.left) != cx ||
+                (cur_rect.bottom - cur_rect.top) != default_cy) {
+                SetWindowPos(sec, NULL, x, y, cx, default_cy, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+            }
+            RestoreChildWindows(sec, sec_dpi);
         }
     }
 }
@@ -312,7 +384,7 @@ static void RestoreSecondaryTaskbars(void) {
 static BOOL s_in_layout = FALSE;
 
 static void ApplyTaskbarSize(HWND hwnd) {
-    if (!hwnd || s_in_layout) return;
+    if (!hwnd || !IsWindow(hwnd) || s_in_layout) return;
     s_in_layout = TRUE;
     QueryDpi(hwnd);
     int new_cy = TE_ScaleDPI(g_config.height, g_current_dpi);
@@ -326,17 +398,23 @@ static void ApplyTaskbarSize(HWND hwnd) {
         int cx = mi.rcMonitor.right - mi.rcMonitor.left;
         ResizeLog(TE_LOG_INFO, "ApplyTaskbarSize: rect=(%d, %d, %d, %d), height=%d, dpi=%u",
                   x, y, cx, new_cy, g_config.height, g_current_dpi);
-        SetWindowPos(hwnd, NULL, x, y, cx, new_cy, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        RECT cur_rect;
+        if (!GetWindowRect(hwnd, &cur_rect) ||
+            cur_rect.left != x || cur_rect.top != y ||
+            (cur_rect.right - cur_rect.left) != cx ||
+            (cur_rect.bottom - cur_rect.top) != new_cy) {
+            SetWindowPos(hwnd, NULL, x, y, cx, new_cy, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        }
         ApplyWorkArea(g_config.height);
-        ResizeChildWindows(hwnd, new_cy);
+        ResizeChildWindows(hwnd, new_cy, g_current_dpi);
         ApplySecondaryTaskbars(g_config.height);
-        RedrawWindow(hwnd, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME | RDW_UPDATENOW);
+        RedrawWindow(hwnd, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
     }
     s_in_layout = FALSE;
 }
 
 static void RestoreTaskbarSize(HWND hwnd) {
-    if (!hwnd || s_in_layout) return;
+    if (!hwnd || !IsWindow(hwnd) || s_in_layout) return;
     s_in_layout = TRUE;
     QueryDpi(hwnd);
     int default_cy = TE_ScaleDPI(TE_DEFAULT_TASKBAR_HEIGHT, g_current_dpi);
@@ -349,11 +427,18 @@ static void RestoreTaskbarSize(HWND hwnd) {
         int y = mi.rcMonitor.bottom - default_cy;
         int cx = mi.rcMonitor.right - mi.rcMonitor.left;
         ResizeLog(TE_LOG_INFO, "RestoreTaskbarSize: rect=(%d, %d, %d, %d)", x, y, cx, default_cy);
-        SetWindowPos(hwnd, NULL, x, y, cx, default_cy, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        RECT cur_rect;
+        if (!GetWindowRect(hwnd, &cur_rect) ||
+            cur_rect.left != x || cur_rect.top != y ||
+            (cur_rect.right - cur_rect.left) != cx ||
+            (cur_rect.bottom - cur_rect.top) != default_cy) {
+            SetWindowPos(hwnd, NULL, x, y, cx, default_cy, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        }
         RestoreWorkArea();
-        RestoreChildWindows(hwnd);
+        RestoreChildWindows(hwnd, g_current_dpi);
         RestoreSecondaryTaskbars();
-        RedrawWindow(hwnd, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME | RDW_UPDATENOW);
+        RemoveAllBridgeSubclasses();
+        RedrawWindow(hwnd, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
     }
     s_in_layout = FALSE;
 }
@@ -364,48 +449,50 @@ static LRESULT CALLBACK ResizeSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, L
     
     switch (msg) {
         case WM_NCDESTROY:
+            g_enabled = FALSE;
             RemoveWindowSubclass(hwnd, ResizeSubclassProc, uIdSubclass);
             return DefSubclassProc(hwnd, msg, wParam, lParam);
         case WM_GETMINMAXINFO: {
             LRESULT res = DefSubclassProc(hwnd, msg, wParam, lParam);
-            MINMAXINFO* mmi = (MINMAXINFO*)lParam;
-            int new_cy = TE_ScaleDPI(g_config.height, g_current_dpi);
-            if (mmi->ptMinTrackSize.y > new_cy) {
-                mmi->ptMinTrackSize.y = new_cy;
+            if (g_enabled) {
+                MINMAXINFO* mmi = (MINMAXINFO*)lParam;
+                UINT dpi = QueryWindowDpi(hwnd, g_current_dpi);
+                int new_cy = TE_ScaleDPI(g_config.height, dpi);
+                if (mmi && new_cy > 0 && mmi->ptMinTrackSize.y > new_cy) {
+                    mmi->ptMinTrackSize.y = new_cy;
+                }
             }
             return res;
         }
         case WM_WINDOWPOSCHANGING: {
-            LRESULT res = DefSubclassProc(hwnd, msg, wParam, lParam);
             WINDOWPOS* wp = (WINDOWPOS*)lParam;
-            int new_cy = TE_ScaleDPI(g_config.height, g_current_dpi);
-            HMONITOR hMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
-            MONITORINFO mi;
-            memset(&mi, 0, sizeof(mi));
-            mi.cbSize = sizeof(MONITORINFO);
-            if (GetMonitorInfoW(hMon, &mi)) {
-                wp->y = mi.rcMonitor.bottom - new_cy;
-                wp->cy = new_cy;
-                wp->x = mi.rcMonitor.left;
-                wp->cx = mi.rcMonitor.right - mi.rcMonitor.left;
-                wp->flags &= ~(SWP_NOMOVE | SWP_NOSIZE);
+            if (g_enabled && wp && (!(wp->flags & SWP_NOSIZE) || !(wp->flags & SWP_NOMOVE))) {
+                UINT dpi = QueryWindowDpi(hwnd, g_current_dpi);
+                g_current_dpi = dpi;
+                int new_cy = TE_ScaleDPI(g_config.height, dpi);
+                HMONITOR hMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
+                MONITORINFO mi;
+                memset(&mi, 0, sizeof(mi));
+                mi.cbSize = sizeof(MONITORINFO);
+                if (new_cy > 0 && GetMonitorInfoW(hMon, &mi)) {
+                    wp->y = mi.rcMonitor.bottom - new_cy;
+                    wp->cy = new_cy;
+                    wp->x = mi.rcMonitor.left;
+                    wp->cx = mi.rcMonitor.right - mi.rcMonitor.left;
+                    wp->flags &= ~(SWP_NOMOVE | SWP_NOSIZE);
+                }
             }
-            return res;
+            return DefSubclassProc(hwnd, msg, wParam, lParam);
         }
         case WM_SIZE:
-        case WM_WINDOWPOSCHANGED: {
-            LRESULT res = DefSubclassProc(hwnd, msg, wParam, lParam);
-            if (!s_in_layout) {
-                s_in_layout = TRUE;
-                int new_cy = TE_ScaleDPI(g_config.height, g_current_dpi);
-                ResizeChildWindows(hwnd, new_cy);
-                s_in_layout = FALSE;
-            }
-            return res;
-        }
+        case WM_WINDOWPOSCHANGED:
+            return DefSubclassProc(hwnd, msg, wParam, lParam);
         case WM_DPICHANGED: {
-            g_current_dpi = HIWORD(wParam);
-            ApplyTaskbarSize(hwnd);
+            UINT new_dpi = HIWORD(wParam);
+            if (g_enabled && new_dpi > 0 && new_dpi != g_current_dpi) {
+                g_current_dpi = new_dpi;
+                ApplyTaskbarSize(hwnd);
+            }
             break;
         }
     }
@@ -438,12 +525,16 @@ static void ParseConfig(const cJSON* config) {
 static void OnConfigChanged(uint32_t type, const void* data, void* user_data) {
     (void)type; (void)user_data;
     const TE_ConfigChangedData* changed = (const TE_ConfigChangedData*)data;
-    if (!changed || !changed->new_config) return;
+    if (!changed || !changed->plugin_name || strcmp(changed->plugin_name, "taskbar_resize") != 0 || !changed->new_config) {
+        return;
+    }
 
     const cJSON* enabled_node = cJSON_GetObjectItemCaseSensitive((const cJSON*)changed->new_config, "enabled");
     if (enabled_node && cJSON_IsBool(enabled_node) && !cJSON_IsTrue(enabled_node)) {
         ResizeLog(TE_LOG_INFO, "OnConfigChanged: taskbar_resize disabled via config, restoring default taskbar");
+        g_enabled = FALSE;
         if (g_ctx && g_ctx->taskbar_hwnd) {
+            RemoveWindowSubclass(g_ctx->taskbar_hwnd, ResizeSubclassProc, SUBCLASS_RESIZE_ID);
             RestoreTaskbarSize(g_ctx->taskbar_hwnd);
         }
         if (g_ctx && g_ctx->publish_state) {
@@ -458,10 +549,19 @@ static void OnConfigChanged(uint32_t type, const void* data, void* user_data) {
     ParseConfig((const cJSON*)changed->new_config);
     ResizeLog(TE_LOG_INFO, "OnConfigChanged: new height=%d, padding_top=%d, padding_bottom=%d, icon_spacing=%d",
               g_config.height, g_config.padding_top, g_config.padding_bottom, g_config.icon_spacing);
-    ApplyTaskbarSize(g_ctx->taskbar_hwnd);
+    if (g_ctx && g_ctx->taskbar_hwnd) {
+        if (!g_enabled) {
+            g_enabled = TRUE;
+            DWORD_PTR ref_data = 0;
+            if (!GetWindowSubclass(g_ctx->taskbar_hwnd, ResizeSubclassProc, SUBCLASS_RESIZE_ID, &ref_data)) {
+                SetWindowSubclass(g_ctx->taskbar_hwnd, ResizeSubclassProc, SUBCLASS_RESIZE_ID, 0);
+            }
+        }
+        ApplyTaskbarSize(g_ctx->taskbar_hwnd);
+    }
 
     /* Re-publish updated height to shared state store */
-    if (g_ctx->publish_state) {
+    if (g_ctx && g_ctx->publish_state) {
         StateValue height_val;
         height_val.type = TE_STATE_INT;
         height_val.data.int_val = g_config.height;
@@ -472,24 +572,40 @@ static void OnConfigChanged(uint32_t type, const void* data, void* user_data) {
 static void OnDpiChanged(uint32_t type, const void* data, void* user_data) {
     (void)type; (void)user_data;
     const TE_DpiChangedData* dpi_data = (const TE_DpiChangedData*)data;
-    g_current_dpi = dpi_data->new_dpi;
-    ResizeLog(TE_LOG_INFO, "OnDpiChanged: new dpi=%u", g_current_dpi);
-    ApplyTaskbarSize(g_ctx->taskbar_hwnd);
+    if (!dpi_data || !g_enabled || !g_ctx || !g_ctx->taskbar_hwnd) return;
+    if (dpi_data->new_dpi > 0 && dpi_data->new_dpi != g_current_dpi) {
+        g_current_dpi = dpi_data->new_dpi;
+        ResizeLog(TE_LOG_INFO, "OnDpiChanged: new dpi=%u", g_current_dpi);
+        ApplyTaskbarSize(g_ctx->taskbar_hwnd);
+    }
 }
 
 static HRESULT Initialize(const PluginContext* ctx) {
     g_ctx = ctx;
-    g_current_dpi = ctx->dpi ? ctx->dpi : 96;
-    ParseConfig(g_ctx->config);
+    g_enabled = FALSE;
+    s_in_layout = FALSE;
+    g_work_area_saved = FALSE;
+    RemoveAllBridgeSubclasses();
+    g_current_dpi = (ctx && ctx->dpi) ? ctx->dpi : 96;
+    if (g_ctx) {
+        ParseConfig(g_ctx->config);
+    }
     ResizeLog(TE_LOG_INFO, "Initialize: configured height=%d, dpi=%u", g_config.height, g_current_dpi);
     return TE_S_OK;
 }
 
 static HRESULT Enable(void) {
+    if (!g_ctx || !g_ctx->taskbar_hwnd) return TE_E_INVALIDARG;
     ResizeLog(TE_LOG_INFO, "Enable: height=%d, applying subclass and resizing", g_config.height);
-    SetWindowSubclass(g_ctx->taskbar_hwnd, ResizeSubclassProc, SUBCLASS_RESIZE_ID, 0);
-    g_ctx->subscribe(TE_EVENT_CONFIG_CHANGED, OnConfigChanged, NULL);
-    g_ctx->subscribe(TE_EVENT_DPI_CHANGED, OnDpiChanged, NULL);
+    g_enabled = TRUE;
+    DWORD_PTR ref_data = 0;
+    if (!GetWindowSubclass(g_ctx->taskbar_hwnd, ResizeSubclassProc, SUBCLASS_RESIZE_ID, &ref_data)) {
+        SetWindowSubclass(g_ctx->taskbar_hwnd, ResizeSubclassProc, SUBCLASS_RESIZE_ID, 0);
+    }
+    if (g_ctx->subscribe) {
+        g_ctx->subscribe(TE_EVENT_CONFIG_CHANGED, OnConfigChanged, NULL);
+        g_ctx->subscribe(TE_EVENT_DPI_CHANGED, OnDpiChanged, NULL);
+    }
     
     ApplyTaskbarSize(g_ctx->taskbar_hwnd);
 
@@ -506,6 +622,7 @@ static HRESULT Enable(void) {
 
 static HRESULT Disable(void) {
     ResizeLog(TE_LOG_INFO, "Disable: restoring default height");
+    g_enabled = FALSE;
     if (g_ctx && g_ctx->taskbar_hwnd) {
         RemoveWindowSubclass(g_ctx->taskbar_hwnd, ResizeSubclassProc, SUBCLASS_RESIZE_ID);
         if (g_ctx->unsubscribe) {
@@ -513,6 +630,8 @@ static HRESULT Disable(void) {
             g_ctx->unsubscribe(TE_EVENT_DPI_CHANGED, OnDpiChanged);
         }
         RestoreTaskbarSize(g_ctx->taskbar_hwnd);
+    } else {
+        RemoveAllBridgeSubclasses();
     }
 
     /* Publish default height to shared state store so other plugins sync */
@@ -533,6 +652,10 @@ static HRESULT Update(float delta_time) {
 
 static HRESULT Shutdown(void) {
     ResizeLog(TE_LOG_INFO, "Shutdown called");
+    if (g_enabled || (g_ctx && g_ctx->taskbar_hwnd)) {
+        Disable();
+    }
+    RemoveAllBridgeSubclasses();
     g_ctx = NULL;
     return TE_S_OK;
 }

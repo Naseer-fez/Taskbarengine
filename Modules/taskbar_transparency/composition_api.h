@@ -33,6 +33,7 @@ typedef struct TE_TransparencySettings {
     uint32_t color_argb;        /**< Color in ARGB format (0xAARRGGBB or 0x00RRGGBB). */
     uint32_t accent_flags;      /**< Accent policy flags (e.g. 2 for acrylic luminance). */
     bool apply_secondary;       /**< Whether to apply to secondary monitor taskbars. */
+    bool live_wallpaper_compatibility; /**< Use non-blurring transparent tint for desktop renderers. */
 } TE_TransparencySettings;
 
 /**
