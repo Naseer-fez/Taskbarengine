@@ -244,6 +244,13 @@ static const SettingDescriptor s_descriptors[] = {
         "Whether to apply transparency to taskbars on multi-monitor setups",
         TE_SETTING_BOOL,
         { .bool_val = { 1 } }
+    },
+    {
+        "live_wallpaper_compatibility",
+        "LiveWallpaper Compatibility",
+        "Use a transparent tint without blur for desktop wallpaper rendering. Off preserves standard transparency behavior.",
+        TE_SETTING_BOOL,
+        { .bool_val = { 0 } }
     }
 };
 

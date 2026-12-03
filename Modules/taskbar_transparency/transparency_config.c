@@ -13,6 +13,7 @@ void TE_TransparencyConfigSetDefaults(TE_TransparencySettings* settings) {
     settings->color_argb = 0x44000000u;
     settings->accent_flags = 2;
     settings->apply_secondary = true;
+    settings->live_wallpaper_compatibility = false;
 }
 
 TE_TransparencyMode TE_TransparencyModeFromString(const char* str) {
@@ -154,6 +155,11 @@ bool TE_TransparencyConfigParseJson(const struct cJSON* config, TE_TransparencyS
     const cJSON* sec_item = cJSON_GetObjectItemCaseSensitive(target, "apply_secondary");
     if (sec_item && cJSON_IsBool(sec_item)) {
         settings->apply_secondary = cJSON_IsTrue(sec_item) ? true : false;
+    }
+
+    const cJSON* compatibility_item = cJSON_GetObjectItemCaseSensitive(target, "live_wallpaper_compatibility");
+    if (compatibility_item && cJSON_IsBool(compatibility_item)) {
+        settings->live_wallpaper_compatibility = cJSON_IsTrue(compatibility_item);
     }
 
     return true;

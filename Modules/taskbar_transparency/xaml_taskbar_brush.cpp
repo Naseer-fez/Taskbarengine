@@ -379,7 +379,13 @@ private:
 
         const float tint_opacity = EffectiveTintOpacity(settings.color_argb, settings.opacity);
         wuxm::Brush brush{ nullptr };
-        if (settings.mode == TE_MODE_ACRYLIC || settings.mode == TE_MODE_BLUR) {
+        if (settings.live_wallpaper_compatibility) {
+            // The compatibility mode avoids HostBackdrop sampling in the XAML
+            // island as well as acrylic accent composition on its HWND.
+            wuxm::SolidColorBrush solid(OpaqueTint(settings.color_argb));
+            solid.Opacity(tint_opacity);
+            brush = std::move(solid);
+        } else if (settings.mode == TE_MODE_ACRYLIC || settings.mode == TE_MODE_BLUR) {
             wuxm::AcrylicBrush acrylic;
             // The taskbar is an XAML island hosted by Explorer. Backdrop only
             // samples the island's own content (often a solid fill); HostBackdrop
@@ -399,13 +405,15 @@ private:
 
         target.applied_fill = brush;
         target.background.Fill(brush);
-        const char* brush_type = settings.mode == TE_MODE_ACRYLIC ? "AcrylicBrush" :
+        const char* brush_type = settings.live_wallpaper_compatibility ? "SolidColorBrush(compatibility)" :
+                                 settings.mode == TE_MODE_ACRYLIC ? "AcrylicBrush" :
                                  settings.mode == TE_MODE_BLUR ? "AcrylicBrush(untinted)" :
                                  settings.mode == TE_MODE_TINT ? "SolidColorBrush" : "TransparentBrush";
         char message[320]{};
         sprintf_s(message,
-            "Shape.Fill applied target=%p brush=%s source=HostBackdrop tint=0x%08X tintOpacity=%.4f result=HRESULT_S_OK visual_pixels=unverified",
-            target.hwnd, brush_type, settings.color_argb, tint_opacity);
+            "Shape.Fill applied target=%p brush=%s source=%s tint=0x%08X tintOpacity=%.4f result=HRESULT_S_OK visual_pixels=unverified",
+            target.hwnd, brush_type, settings.live_wallpaper_compatibility ? "solid" : "HostBackdrop",
+            settings.color_argb, tint_opacity);
         Log(TE_LOG_INFO, message);
     }
 
