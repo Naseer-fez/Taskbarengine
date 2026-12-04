@@ -2,6 +2,8 @@
 
 #include <windows.h>
 
+#define IDI_APPICON 1
+
 #ifdef __cplusplus
 extern "C" {
 #endif

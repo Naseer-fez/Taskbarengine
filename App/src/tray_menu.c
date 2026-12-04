@@ -8,6 +8,7 @@
 #define IDM_DISABLE_RESIZE   102
 #define IDM_TOGGLE_STARTUP   103
 #define IDM_EXIT             104
+#define IDM_OPEN_SETTINGS    105
 
 typedef struct TrayIpcWork {
     TE_IpcMsgType type;
@@ -86,8 +87,10 @@ void TE_TrayMenuShow(HWND hwnd, POINT pt) {
     BOOL startup = IsTrayStartupEnabled();
 
     HMENU hMenu = CreatePopupMenu();
-    AppendMenuW(hMenu, MF_STRING, IDM_ENABLE_RESIZE, L"Enable Taskbar Resize");
-    AppendMenuW(hMenu, MF_STRING, IDM_DISABLE_RESIZE, L"Disable Taskbar Resize");
+    AppendMenuW(hMenu, MF_STRING, IDM_ENABLE_RESIZE, L"Enable taskbar resizing");
+    AppendMenuW(hMenu, MF_STRING, IDM_DISABLE_RESIZE, L"Disable taskbar resizing");
+    AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(hMenu, MF_STRING, IDM_OPEN_SETTINGS, L"Settings (transparency and LiveWallpaper compatibility)");
     AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(hMenu, MF_STRING | (startup ? MF_CHECKED : MF_UNCHECKED),
                 IDM_TOGGLE_STARTUP, L"Run at Startup");
@@ -102,6 +105,12 @@ void TE_TrayMenuShow(HWND hwnd, POINT pt) {
         QueueTrayIpcCommand(TE_IPC_MSG_ENABLE_PLUGIN, "taskbar_resize");
     } else if (cmd == IDM_DISABLE_RESIZE) {
         QueueTrayIpcCommand(TE_IPC_MSG_DISABLE_PLUGIN, "taskbar_resize");
+    } else if (cmd == IDM_OPEN_SETTINGS) {
+        WCHAR path[MAX_PATH] = { 0 };
+        if (GetModuleFileNameW(NULL, path, MAX_PATH)) {
+            WCHAR* slash = wcsrchr(path, L'\\');
+            if (slash) { *(slash + 1) = L'\0'; StringCchCatW(path, ARRAYSIZE(path), L"TaskbarEngineSettings.exe"); ShellExecuteW(NULL, L"open", path, NULL, NULL, SW_SHOWNORMAL); }
+        }
     } else if (cmd == IDM_TOGGLE_STARTUP) {
         TraySetStartupEnabled(!startup);
     } else if (cmd == IDM_EXIT) {
