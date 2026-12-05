@@ -1,11 +1,13 @@
 #include <windows.h>
 #include <shellapi.h>
+#include <strsafe.h>
 #include <stdio.h>
 #include <string>
 #include <fstream>
 #include <sstream>
 #include <thread>
 #include "TaskbarIPC.h"
+#include "include/app/tray.h"
 
 extern "C" {
 #include "../ThirdParty/cJSON/cJSON.h"
@@ -24,6 +26,7 @@ void UninjectPayload();
 #define ID_TRAYICON 1
 #define ID_TRAY_EXIT 1001
 #define ID_TRAY_RELOAD 1002
+#define ID_TRAY_SETTINGS 1003
 #define WM_ENGINE_SHUTDOWN_COMPLETE (WM_APP + 10)
 
 NOTIFYICONDATAW nid = {};
@@ -147,7 +150,8 @@ void SetupTrayIcon(HWND hwnd) {
     nid.uID = ID_TRAYICON;
     nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid.uCallbackMessage = WM_TRAYICON;
-    nid.hIcon = LoadIcon(NULL, IDI_APPLICATION); // Placeholder for a sleek custom icon
+    nid.hIcon = LoadIconW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(IDI_APPICON));
+    if (!nid.hIcon) nid.hIcon = LoadIconW(NULL, MAKEINTRESOURCEW(32512));
     wcscpy_s(nid.szTip, 128, L"TaskbarEngine (Running)");
 
     HANDLE hThread = CreateThread(NULL, 0, [](LPVOID) -> DWORD {
@@ -177,11 +181,27 @@ void ShowContextMenu(HWND hwnd, POINT pt) {
     HMENU hMenu = CreatePopupMenu();
     InsertMenuW(hMenu, (UINT)-1, MF_BYPOSITION | MF_STRING, ID_TRAY_RELOAD, L"Reload Config");
     InsertMenuW(hMenu, (UINT)-1, MF_BYPOSITION | MF_SEPARATOR, 0, NULL);
+    InsertMenuW(hMenu, (UINT)-1, MF_BYPOSITION | MF_STRING, ID_TRAY_SETTINGS,
+                L"Settings (transparency and LiveWallpaper compatibility)");
+    InsertMenuW(hMenu, (UINT)-1, MF_BYPOSITION | MF_SEPARATOR, 0, NULL);
     InsertMenuW(hMenu, (UINT)-1, MF_BYPOSITION | MF_STRING, ID_TRAY_EXIT, L"Exit");
 
     SetForegroundWindow(hwnd);
-    TrackPopupMenu(hMenu, TPM_BOTTOMALIGN | TPM_LEFTALIGN, pt.x, pt.y, 0, hwnd, NULL);
+    const UINT command = TrackPopupMenu(hMenu, TPM_BOTTOMALIGN | TPM_LEFTALIGN | TPM_RETURNCMD,
+                                        pt.x, pt.y, 0, hwnd, NULL);
     DestroyMenu(hMenu);
+    if (command == ID_TRAY_SETTINGS) {
+        wchar_t path[MAX_PATH]{};
+        if (GetModuleFileNameW(NULL, path, ARRAYSIZE(path))) {
+            wchar_t* slash = wcsrchr(path, L'\\');
+            if (slash) {
+                *(slash + 1) = L'\0';
+                if (SUCCEEDED(StringCchCatW(path, ARRAYSIZE(path), L"TaskbarEngineSettings.exe"))) {
+                    ShellExecuteW(NULL, L"open", path, NULL, NULL, SW_SHOWNORMAL);
+                }
+            }
+        }
+    }
 }
 
 void LoadConfigAndNotify(HWND /*hwnd*/) {
