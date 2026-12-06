@@ -5,10 +5,12 @@ add_executable(TaskbarEngine WIN32
     src/tray_menu.c
     src/crash_recovery.c
     res/app.manifest
+    res/app.rc
 )
 
 add_executable(TaskbarEngineHost WIN32
     TaskbarEngineHost.cpp
+    res/app.rc
 )
 
 

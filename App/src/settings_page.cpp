@@ -12,8 +12,10 @@
 #undef FindText
 #undef FindTextW
 #undef FindTextA
+#undef GetCurrentTime
 #include <winrt/Windows.UI.Text.h>
 #include <winrt/Microsoft.UI.Xaml.Media.h>
+#include <winrt/Microsoft.UI.Xaml.Media.Animation.h>
 #include <cmath>
 #include <algorithm>
 #include <cstdlib>
@@ -1824,8 +1826,12 @@ Page CreateDynamicIslandPage()
 static Page CreateGenericPluginSettingsPage(const std::string& plugin_name, const std::string& schema_json)
 {
     const std::vector<WidgetCatalogItem> widget_catalog = plugin_name == "widget_host" ? ReadWidgetCatalog() : std::vector<WidgetCatalogItem>{};
-    std::unordered_map<std::string, std::string> widget_names;
-    for (const auto& widget : widget_catalog) widget_names.emplace(widget.id, widget.name);
+    auto widget_names = std::make_shared<std::unordered_map<std::string, std::string>>();
+    for (const auto& widget : widget_catalog) widget_names->emplace(widget.id, widget.name);
+    auto widgetTextBoxes = std::make_shared<std::vector<std::pair<std::string, TextBox>>>();
+    std::shared_ptr<std::vector<std::string>> widgetOrderItems;
+    std::shared_ptr<std::function<void()>> widgetRefreshOrder;
+    std::function<void()> widgetSaveOrder;
     Page page;
     ScrollViewer scroll;
     StackPanel panel;
@@ -1874,6 +1880,12 @@ static Page CreateGenericPluginSettingsPage(const std::string& plugin_name, cons
 
         StackPanel orderingPanel;
         orderingPanel.Spacing(6);
+        try {
+            winrt::Microsoft::UI::Xaml::Media::Animation::TransitionCollection transitions;
+            transitions.Append(winrt::Microsoft::UI::Xaml::Media::Animation::AddDeleteThemeTransition());
+            transitions.Append(winrt::Microsoft::UI::Xaml::Media::Animation::RepositionThemeTransition());
+            orderingPanel.ChildrenTransitions(transitions);
+        } catch (...) {}
         TextBlock orderTitle;
         orderTitle.Text(L"Choose and arrange widgets");
         orderTitle.FontSize(15.0);
@@ -1925,8 +1937,11 @@ static Page CreateGenericPluginSettingsPage(const std::string& plugin_name, cons
             }
             SaveAndReload("widget_host", "layout", layout);
         };
+        widgetOrderItems = orderItems;
+        widgetSaveOrder = saveOrder;
         auto rows = std::make_shared<std::vector<StackPanel>>();
         auto refreshOrder = std::make_shared<std::function<void()>>();
+        widgetRefreshOrder = refreshOrder;
         *refreshOrder = [orderingPanel, orderItems, rows, refreshOrder, widget_names, saveOrder]() {
             while (orderingPanel.Children().Size() > 2) orderingPanel.Children().RemoveAt(orderingPanel.Children().Size() - 1);
             rows->clear();
@@ -1936,8 +1951,8 @@ static Page CreateGenericPluginSettingsPage(const std::string& plugin_name, cons
                 row.Spacing(12);
                 row.VerticalAlignment(VerticalAlignment::Center);
                 TextBlock name;
-                const auto found_name = widget_names.find((*orderItems)[index]);
-                const std::string display_name = found_name != widget_names.end() ? found_name->second :
+                const auto found_name = widget_names->find((*orderItems)[index]);
+                const std::string display_name = found_name != widget_names->end() ? found_name->second :
                     (*orderItems)[index] == "sysmon" ? "System monitor" :
                     (*orderItems)[index] == "clock" ? "Clock" : (*orderItems)[index] == "media" ? "Media" : (*orderItems)[index];
                 name.Text(to_hstring(display_name));
@@ -2037,8 +2052,8 @@ static Page CreateGenericPluginSettingsPage(const std::string& plugin_name, cons
                     const std::string section = separator == std::string::npos ? "general" : key.substr(0, separator);
                     if (activeWidgetSection != section) {
                         activeWidgetSection = section;
-                        const auto section_name = widget_names.find(section);
-                        const std::string section_title = section_name != widget_names.end() ? section_name->second :
+                        const auto section_name = widget_names->find(section);
+                        const std::string section_title = section_name != widget_names->end() ? section_name->second :
                             section == "general" ? "Widget host" : section == "sysmon" ? "System monitor" :
                             section == "clock" ? "Clock" : section == "media" ? "Media" : section;
                         if (section == "general") {
@@ -2235,6 +2250,9 @@ static Page CreateGenericPluginSettingsPage(const std::string& plugin_name, cons
                     txt.LostFocus([plugin_name, key](IInspectable const& sender, RoutedEventArgs const&) {
                         SaveAndReload(plugin_name, key, cJSON_CreateString(to_string(sender.as<TextBox>().Text()).c_str()));
                     });
+                    if (plugin_name == "widget_host") {
+                        widgetTextBoxes->emplace_back(key, txt);
+                    }
                     itemPanel.Children().Append(txt);
                 } else if (type == "color") {
                     ColorPicker picker;
@@ -2308,6 +2326,52 @@ static Page CreateGenericPluginSettingsPage(const std::string& plugin_name, cons
     }
     if (parsedSchema) cJSON_Delete(parsedSchema);
     
+    if (plugin_name == "widget_host") {
+        auto widgetActionBar = CreateActionBar(L"Apply & Refresh Widgets");
+        widgetActionBar.applyBtn.Click(
+            [widgetActionBar, widgetTextBoxes, widgetOrderItems, widgetRefreshOrder, widgetSaveOrder, widget_names](IInspectable const&, RoutedEventArgs const&) {
+                std::vector<SettingKeyValue> pendingItems;
+                for (const auto& entry : *widgetTextBoxes) {
+                    pendingItems.push_back({ entry.first, cJSON_CreateString(to_string(entry.second.Text()).c_str()) });
+                }
+                if (!pendingItems.empty()) {
+                    SaveMultipleAndReload("widget_host", std::move(pendingItems));
+                }
+
+                if (widgetOrderItems && widgetRefreshOrder && *widgetRefreshOrder) {
+                    const auto latest_catalog = ReadWidgetCatalog();
+                    bool added_new_widget = false;
+                    for (const auto& w : latest_catalog) {
+                        widget_names->emplace(w.id, w.name);
+                        if (std::find(widgetOrderItems->begin(), widgetOrderItems->end(), w.id) == widgetOrderItems->end()) {
+                            widgetOrderItems->push_back(w.id);
+                            added_new_widget = true;
+                        }
+                    }
+                    if (added_new_widget) {
+                        if (widgetSaveOrder) widgetSaveOrder();
+                        (*widgetRefreshOrder)();
+                    }
+                }
+
+                const bool connected = GuiIpcIsConnected();
+                QueueSettingsWork([] {
+                    GuiIpcReloadConfig();
+                    if (GetBoolSetting("widget_host", "enabled", true)) {
+                        GuiIpcDisablePlugin("widget_host");
+                        GuiIpcEnablePlugin("widget_host");
+                    } else {
+                        GuiIpcDisablePlugin("widget_host");
+                    }
+                });
+
+                ShowTimedStatus(widgetActionBar.statusLbl,
+                    connected ? L"Widgets refreshed and settings applied."
+                              : L"Settings saved. Start the engine to apply changes.");
+            });
+        panel.Children().Append(widgetActionBar.panel);
+    }
+
     scroll.Content(panel);
     page.Content(scroll);
     return page;
@@ -2340,6 +2404,9 @@ static Page CreateFrostedGlassPage()
     panel.Children().Append(CreateSectionHeader(L"Appearance"));
     panel.Children().Append(CreateToggleSettingCard(
         L"Enable frosted glass", L"Apply the selected material to the taskbar.", plugin, "enabled", true));
+    panel.Children().Append(CreateToggleSettingCard(
+        L"LiveWallpaper compatibility", L"Use a transparent color tint without acrylic or blur for desktop wallpaper playback.",
+        plugin, "live_wallpaper_compatibility", false));
 
     ComboBox mode;
     mode.MinWidth(190);
